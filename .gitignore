@@ -1,0 +1,18 @@
+.DS_Store
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+app/ssl/*.pem
+app/ssl/*.crt
+app/ssl/*.csr
+app/ssl/*.key
+app/ssl/*.srl
+# Logs go to stdout (systemd journal on the Pi): nothing is kept here except the placeholder
+app/logs/*
+!app/logs/APP_LOG_WILL_GO_HERE
+# Runtime data written by the service
+app/data/*
+!app/data/.gitkeep
+windfire-expenses-backend/
+test/windfire-expenses-backend-test/
+.env

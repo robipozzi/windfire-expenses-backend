@@ -1,0 +1,52 @@
+[Unit]
+Description=Windfire Expenses Backend
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ service_user }}
+Group={{ service_group }}
+WorkingDirectory={{ remote_app_dir }}
+Environment=ENVIRONMENT=prod
+Environment=LOG_LEVEL={{ log_level }}
+# Flush stdout on every write, so log lines reach the journal at once
+Environment=PYTHONUNBUFFERED=1
+# The only secret: systemd decrypts it into the read-only credentials directory of the unit (%d)
+LoadCredentialEncrypted={{ anthropic_credential }}:/etc/credstore.encrypted/{{ anthropic_credential }}
+Environment=ANTHROPIC_API_KEY_FILE=%d/{{ anthropic_credential }}
+ExecStart={{ venv_path }}/bin/python {{ process }}
+Restart=on-failure
+RestartSec=5
+# Logs: stdout/stderr to the journal (journalctl -u {{ service_name }}), which rotates on its own. No log files
+StandardOutput=journal
+StandardError=journal
+MemoryMax={{ memory_max }}
+# Sandbox: the whole filesystem is read-only to the service (ProtectSystem=strict, ProtectHome=read-only)
+# except ReadWritePaths: the logs and data directories.
+# ProtectHome stays read-only, not yes: the application folder is under {{ remote_home_dir }}
+# (the service user reaches it through a traverse-only ACL on {{ remote_home_dir }}).
+# No MemoryDenyWriteExecute: it breaks JIT runtimes (JVM, Node/V8) and some Python wheels.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths={{ remote_logs_dir }} {{ remote_data_dir }}
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

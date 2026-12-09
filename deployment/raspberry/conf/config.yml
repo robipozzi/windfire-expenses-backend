@@ -1,0 +1,47 @@
+# SSH/sudo user; stages the application under its home folder
+user: pi
+group: pi
+# System user and group the service runs as: no login shell, no supplementary groups (not in sudo)
+service_user: windfire-expenses
+service_group: windfire-expenses
+local_home_dir: "{{ lookup('env', 'HOME') }}"
+local_ssl_dir: "{{ local_home_dir }}/opt/windfire/ssl"
+local_certs_dir: "{{ local_ssl_dir }}/certs/raspberry"
+remote_home_dir: /home/pi
+# Shared, root-owned CA folder installed by windfire-raspberry (configure-windfire-infra.sh --tags windfire_ca): this playbook only checks it
+windfire_ca_dir: /etc/windfire/ca
+windfire_ca_root_certificate: "WindfireRootCA.crt"
+# Windfire Keycloak Root CA: Keycloak's TLS certificate (JWKS endpoint) is signed by it, not by the Windfire Root CA
+keycloak_root_ca_certificate: "WindfireKeycloakRootCA.crt"
+windfire_server_certificate: "windfire-expenses-backend.crt"
+windfire_server_key: "windfire-expenses-backend.key"
+remote_windfire_expenses_dir: "{{ remote_home_dir }}/windfire-expenses-backend"
+remote_app_dir: "{{ remote_windfire_expenses_dir }}/app"
+# The only folders the service may write to (ReadWritePaths of the systemd unit). data/ is kept across deploys
+remote_logs_dir: "{{ remote_app_dir }}/logs"
+remote_data_dir: "{{ remote_app_dir }}/data"
+venv_path: "{{ remote_app_dir }}/windfire-expenses-backend"
+python_interpreter: "python3"
+install_python_modules_script: installPrereqs.sh
+process: expensesApiServer.py
+# systemd service and application (.env) configuration
+service_name: windfire-expenses-backend
+app_name: Windfire Expenses Backend
+api_port_secure: 8446
+memory_max: 150M
+allowed_hosts: raspberry01,localhost
+# Browser origins allowed to call the API (windfire-ui-react on raspberry01)
+cors_origins: https://raspberry01:8445
+health_check_host: raspberry01
+log_level: INFO
+# Anthropic API key, encrypted with systemd-creds and exposed to the app as ANTHROPIC_API_KEY_FILE
+anthropic_credential: "{{ service_name }}-anthropic"
+# Keycloak base URL as it appears in the token issuer (KEYCLOAK_ISSUER_URL), without /realms/<realm>.
+# Signing keys are always fetched from the LAN JWKS endpoint (KEYCLOAK_SERVER:KEYCLOAK_SERVER_PORT), never over this URL.
+keycloak_public_issuer_url: "https://auth.windfire.cc"
+# Public or LAN-only access, as recorded on the Pi by windfire-raspberry's switch-windfire-exposure.sh
+# (/etc/ansible/facts.d/windfire.fact, read as ansible_local.windfire.exposure; no file means public). While Windfire is
+# LAN-only, Keycloak issues tokens with its internal URL, so a deploy keeps that mode.
+windfire_exposure: "{{ ansible_local.windfire.exposure | default('public') }}"
+keycloak_issuer_url: >-
+  {{ ('https://' ~ keycloak_server ~ ':' ~ keycloak_server_port) if windfire_exposure == 'lan' else keycloak_public_issuer_url }}

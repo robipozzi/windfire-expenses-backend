@@ -1,0 +1,22 @@
+--- # Ansible Playbook to deploy Windfire Expenses Backend to the expenses_service host group
+# Facts are gathered (default): conf/config.yml reads the exposure mode from ansible_local.windfire.exposure
+- hosts: expenses_service
+  remote_user: "{{ user }}"
+  become: yes
+  vars:
+    src_dir: "{{ playbook_dir }}"
+    mode: u=rwx
+    keycloak_server: "{{ lookup('env', 'KEYCLOAK_SERVER') | default('raspberry01', true) }}"
+    keycloak_server_port: "{{ lookup('env', 'KEYCLOAK_SERVER_PORT') | default('8443', true) }}"
+    anthropic_api_key: "{{ lookup('env', 'ANTHROPIC_API_KEY') }}"
+  vars_files:
+    - "{{ src_dir }}/conf/config.yml"
+  tasks:
+    ###########################################################
+    ##### Windfire Expenses Backend deployment Section #####
+    ###########################################################
+    - import_tasks: tasks/deploy-app.yaml
+  handlers:
+    - name: reload systemd
+      systemd:
+        daemon_reload: yes

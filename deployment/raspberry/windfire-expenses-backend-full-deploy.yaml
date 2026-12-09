@@ -1,0 +1,48 @@
+--- # Ansible Playbook to upgrade the OS packages, then deploy Windfire Expenses Backend to the expenses_service host group
+# Facts are gathered (default): conf/config.yml reads the exposure mode from ansible_local.windfire.exposure
+- hosts: expenses_service
+  remote_user: "{{ user }}"
+  become: yes
+  vars:
+    src_dir: "{{ playbook_dir }}"
+    mode: u=rwx
+    keycloak_server: "{{ lookup('env', 'KEYCLOAK_SERVER') | default('raspberry01', true) }}"
+    keycloak_server_port: "{{ lookup('env', 'KEYCLOAK_SERVER_PORT') | default('8443', true) }}"
+    anthropic_api_key: "{{ lookup('env', 'ANTHROPIC_API_KEY') }}"
+  vars_files:
+    - "{{ src_dir }}/conf/config.yml"
+  pre_tasks:
+    ###############################################
+    ##### Update package manager repositories #####
+    ###############################################
+    - name: Update package manager repositories cache
+      apt:
+        update_cache: yes
+    ######################################
+    ##### Upgrade installed packages #####
+    ######################################
+    - name: Upgrade installed packages
+      apt:
+        upgrade: dist
+    - name: Remove useless packages from the cache
+      apt:
+        autoclean: yes
+    - name: Remove dependencies that are no longer required
+      apt:
+        autoremove: yes
+    ###########################
+    ##### Openssl Section #####
+    ###########################
+    - name: Install Openssl
+      apt:
+        name: openssl
+        state: present
+  tasks:
+    ###########################################################
+    ##### Windfire Expenses Backend deployment Section #####
+    ###########################################################
+    - import_tasks: tasks/deploy-app.yaml
+  handlers:
+    - name: reload systemd
+      systemd:
+        daemon_reload: yes

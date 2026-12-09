@@ -1,0 +1,345 @@
+---
+# Windfire Expenses Backend deployment tasks, shared by windfire-expenses-backend-deploy.yaml and
+# windfire-expenses-backend-full-deploy.yaml.
+# The play runs with become (root): tasks that write under the pi home folder either set owner/group
+# or run as the connecting user with "become: false", so parent folders are never created as root.
+# The application is staged as pi (rsync, venv and pip run as the connecting user), then the whole
+# application folder is handed over to the service user before the service starts.
+# {{ remote_data_dir }} holds the service's data: it is never deleted or overwritten by a deploy.
+
+# Task 0: Check that deploy.sh exported the configuration and the secret
+- name: Check Keycloak configuration and Anthropic API key are set
+  ansible.builtin.assert:
+    that:
+      - keycloak_server | length > 0
+      - keycloak_server_port | length > 0
+      - anthropic_api_key | length > 0
+    fail_msg: "KEYCLOAK_SERVER, KEYCLOAK_SERVER_PORT and ANTHROPIC_API_KEY must be exported (run deployment/deploy.sh)"
+    quiet: true
+  no_log: true
+
+- name: Show the exposure mode and the token issuer
+  ansible.builtin.debug:
+    msg: >-
+      Exposure mode {{ windfire_exposure }} ({{ '/etc/ansible/facts.d/windfire.fact' if ansible_local.windfire is defined
+      else 'no windfire.fact, default' }}): KEYCLOAK_ISSUER_URL={{ keycloak_issuer_url }},
+      JWKS from {{ keycloak_server }}:{{ keycloak_server_port }}
+
+- name: Check the exposure mode is lan or public
+  ansible.builtin.assert:
+    that:
+      - windfire_exposure in ['lan', 'public']
+    fail_msg: "ansible_local.windfire.exposure is '{{ windfire_exposure }}': expected lan or public (see windfire-raspberry switch-windfire-exposure.sh)"
+    quiet: true
+
+# Task 0b: Create the system user the service runs as
+- name: Create "{{ service_group }}" system group
+  ansible.builtin.group:
+    name: "{{ service_group }}"
+    system: yes
+    state: present
+
+- name: Create "{{ service_user }}" system user (no login shell, no supplementary groups)
+  ansible.builtin.user:
+    name: "{{ service_user }}"
+    group: "{{ service_group }}"
+    groups: ""
+    append: no
+    system: yes
+    shell: /usr/sbin/nologin
+    home: /nonexistent
+    create_home: no
+    state: present
+
+# {{ remote_home_dir }} is 0700: let the service user traverse it (no read/list) to reach the application folder
+- name: Allow "{{ service_user }}" to traverse {{ remote_home_dir }}
+  ansible.posix.acl:
+    path: "{{ remote_home_dir }}"
+    entity: "{{ service_user }}"
+    etype: user
+    permissions: x
+    state: present
+
+# Task 0c: Check the shared CA certificates before the running service is touched: windfire-raspberry
+# (configure-windfire-infra.sh --tags windfire_ca) owns {{ windfire_ca_dir }}, this playbook never writes it.
+# The health check trusts the Windfire Root CA; the service reaches Keycloak's JWKS through the Windfire Keycloak Root CA
+# (KEYCLOAK_CA_PATH).
+- name: Check the shared CA folder {{ windfire_ca_dir }} and certificates
+  stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ windfire_ca_dir }}"
+    - "{{ windfire_ca_dir }}/{{ windfire_ca_root_certificate }}"
+    - "{{ windfire_ca_dir }}/{{ keycloak_root_ca_certificate }}"
+  register: windfire_ca_stat
+
+- name: Fail if the shared CA folder or a CA certificate is missing or writable by anyone but root
+  fail:
+    msg: >-
+      {{ item.item }} on {{ inventory_hostname }} is missing or not root:root
+      {{ '0755' if item.item == windfire_ca_dir else '0644' }}: run ./configure-windfire-infra.sh --tags windfire_ca in windfire-raspberry first
+  when: >-
+    not item.stat.exists
+    or item.stat.pw_name != 'root' or item.stat.gr_name != 'root'
+    or (item.item == windfire_ca_dir and (not item.stat.isdir or item.stat.mode != '0755'))
+    or (item.item != windfire_ca_dir and (not item.stat.isreg or item.stat.mode != '0644'))
+  loop: "{{ windfire_ca_stat.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Check each CA certificate in {{ windfire_ca_dir }} is a valid certificate
+  command: "openssl x509 -noout -in {{ windfire_ca_dir }}/{{ item }}"
+  changed_when: false
+  check_mode: false
+  loop:
+    - "{{ windfire_ca_root_certificate }}"
+    - "{{ keycloak_root_ca_certificate }}"
+
+# Task 1: Stop Windfire Expenses Backend service on remote server
+- name: Stop "{{ service_name }}" systemd service if running
+  ansible.builtin.systemd:
+    name: "{{ service_name }}"
+    state: stopped
+  failed_when: false
+
+# Fallback for processes started by hand with start-expenses-backend.sh
+- name: Get PID for running process "{{ process }}"
+  shell: "pgrep -f {{ process }}"
+  register: app_pid
+  failed_when: app_pid.rc > 1
+  changed_when: false
+
+- name: Kill "{{ process }}" process gracefully
+  shell: "kill -TERM {{ item }}"
+  with_items: "{{ app_pid.stdout_lines }}"
+  when: app_pid.rc == 0
+  register: kill_result
+  failed_when:
+    - kill_result.rc != 0
+    - '"No such process" not in kill_result.stderr'
+
+- name: Wait for "{{ process }}" process graceful termination
+  wait_for:
+    path: "/proc/{{ item }}/status"
+    state: absent
+  with_items: "{{ app_pid.stdout_lines }}"
+  when: app_pid.rc == 0
+  ignore_errors: yes
+
+# Task 2: Clear the previous deployment, keeping {{ remote_data_dir }}
+- name: Find previous deployment files in "{{ remote_windfire_expenses_dir }}" (all but app/)
+  ansible.builtin.find:
+    paths: "{{ remote_windfire_expenses_dir }}"
+    file_type: any
+    hidden: yes
+    excludes:
+      - app
+  register: old_top_files
+
+- name: Find previous deployment files in "{{ remote_app_dir }}" (all but data/)
+  ansible.builtin.find:
+    paths: "{{ remote_app_dir }}"
+    file_type: any
+    hidden: yes
+    excludes:
+      - data
+  register: old_app_files
+
+- name: Remove previous deployment files (data/ is kept)
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ old_top_files.files + old_app_files.files }}"
+  loop_control:
+    label: "{{ item.path }}"
+
+- name: Create "{{ remote_windfire_expenses_dir }}" and "{{ remote_app_dir }}" folders, owned by {{ user }} for staging
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ user }}"
+    group: "{{ group }}"
+    mode: "0755"
+  loop:
+    - "{{ remote_windfire_expenses_dir }}"
+    - "{{ remote_app_dir }}"
+
+# Task 3: Copy Windfire Expenses Backend to remote server
+# .env is templated (Task 4); logs/ and data/ are created below and never synced
+- name: Copy Windfire Expenses Backend to "{{ remote_windfire_expenses_dir }}" directory on remote server
+  ansible.builtin.synchronize:
+    src: "{{ src_dir }}/../../app"
+    dest: "{{ remote_windfire_expenses_dir }}"
+    rsync_opts:
+      - "--exclude=__pycache__"
+      - "--exclude=ssl/*.crt"
+      - "--exclude=ssl/*.key"
+      - "--exclude=ssl/*.csr"
+      - "--exclude=ssl/*.srl"
+      - "--exclude=windfire-expenses-backend"
+      - "--exclude=.env_PLACEHOLDER"
+      - "--exclude=.env"
+      - "--exclude=/app/logs"
+      - "--exclude=/app/data"
+  become: false
+
+# The service user's own TLS folder: only it can enter it
+- name: Make "{{ remote_app_dir }}/ssl" folder accessible only by {{ service_user }}
+  ansible.builtin.file:
+    path: "{{ remote_app_dir }}/ssl"
+    state: directory
+    owner: "{{ service_user }}"
+    group: "{{ service_group }}"
+    mode: "0500"
+
+# The two writable folders of the service (ReadWritePaths in the systemd unit)
+- name: Create "{{ remote_logs_dir }}" and "{{ remote_data_dir }}" directories, writable only by {{ service_user }}
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ service_user }}"
+    group: "{{ service_group }}"
+    mode: "0700"
+  loop:
+    - "{{ remote_logs_dir }}"
+    - "{{ remote_data_dir }}"
+
+# Task 4: Template application configuration (non-secret values only)
+- name: Template "{{ remote_app_dir }}/.env" configuration file
+  ansible.builtin.template:
+    src: "{{ src_dir }}/templates/windfire-expenses-backend.env.j2"
+    dest: "{{ remote_app_dir }}/.env"
+    owner: "{{ service_user }}"
+    group: "{{ service_group }}"
+    mode: "0600"
+
+# Task 5: Copy TLS material: the service user's own copy of its certificate and key
+- name: Copy certificate {{ windfire_server_certificate }} from {{ local_certs_dir }} to "{{ remote_app_dir }}/ssl"
+  copy:
+    src: "{{ local_certs_dir }}/{{ windfire_server_certificate }}"
+    dest: "{{ remote_app_dir }}/ssl/{{ windfire_server_certificate }}"
+    owner: "{{ service_user }}"
+    group: "{{ service_group }}"
+    mode: "0444"
+
+- name: Copy key {{ windfire_server_key }} from {{ local_certs_dir }} to "{{ remote_app_dir }}/ssl"
+  copy:
+    src: "{{ local_certs_dir }}/{{ windfire_server_key }}"
+    dest: "{{ remote_app_dir }}/ssl/{{ windfire_server_key }}"
+    owner: "{{ service_user }}"
+    group: "{{ service_group }}"
+    mode: "0400"
+
+# Task 6: Copy common.sh to remote server (app scripts source ../common.sh)
+- name: Copy common.sh to "{{ remote_windfire_expenses_dir }}" directory on remote server
+  copy:
+    src: "{{ src_dir }}/../../common.sh"
+    dest: "{{ remote_windfire_expenses_dir }}/common.sh"
+    owner: "{{ user }}"
+    group: "{{ group }}"
+    mode: "{{ mode }}"
+
+# Task 7: Create Python virtual environment and install required Python modules
+- name: Create Python virtual environment
+  command:
+    cmd: "{{ python_interpreter }} -m venv {{ venv_path }}"
+    creates: "{{ venv_path }}/bin/activate"
+  become: false
+
+- name: Install required Python modules in virtualenv by running {{ install_python_modules_script }}
+  shell: |
+    source {{ venv_path }}/bin/activate
+    bash ./{{ install_python_modules_script }}
+  args:
+    executable: /bin/bash
+    chdir: "{{ remote_app_dir }}"
+  become: false
+
+- name: List installed packages in virtualenv
+  shell:
+    cmd: "{{ venv_path }}/bin/pip list"
+  register: pip_list
+  changed_when: false
+  become: false
+
+- name: Display installed packages
+  debug:
+    var: pip_list.stdout_lines
+
+# Task 7b: Hand the application folder over to the service user (owner/group only: file modes are kept)
+- name: Change owner of "{{ remote_windfire_expenses_dir }}" and its contents to {{ service_user }}
+  ansible.builtin.file:
+    path: "{{ remote_windfire_expenses_dir }}"
+    state: directory
+    recurse: yes
+    owner: "{{ service_user }}"
+    group: "{{ service_group }}"
+
+# Task 8: Encrypt the Anthropic API key at rest with systemd-creds (plaintext never written to disk)
+- name: Ensure /etc/credstore.encrypted directory exists
+  file:
+    path: /etc/credstore.encrypted
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Encrypt the Anthropic API key with systemd-creds into /etc/credstore.encrypted/{{ anthropic_credential }}
+  command:
+    cmd: "systemd-creds encrypt --name={{ anthropic_credential }} --with-key=host - /etc/credstore.encrypted/{{ anthropic_credential }}"
+    stdin: "{{ anthropic_api_key }}"
+    stdin_add_newline: false
+  no_log: true
+  notify: reload systemd
+
+# Task 9: Install systemd unit
+- name: Template Windfire Expenses Backend systemd unit
+  template:
+    src: "{{ src_dir }}/templates/windfire-expenses-backend.service.j2"
+    dest: "/etc/systemd/system/{{ service_name }}.service"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: reload systemd
+
+# Task 10: Start Windfire Expenses Backend service
+- name: Reload systemd, enable and start "{{ service_name }}" service
+  systemd:
+    daemon_reload: yes
+    name: "{{ service_name }}"
+    state: started
+    enabled: yes
+
+# Task 11: Post-deploy health check
+- name: Check Windfire Expenses Backend service health
+  block:
+    - name: Verify Windfire Expenses Backend is listening on port {{ api_port_secure }}
+      wait_for:
+        port: "{{ api_port_secure }}"
+        host: 127.0.0.1
+        timeout: 60
+
+    - name: Call https://{{ health_check_host }}:{{ api_port_secure }}/v1/monitor/health
+      uri:
+        url: "https://{{ health_check_host }}:{{ api_port_secure }}/v1/monitor/health"
+        ca_path: "{{ windfire_ca_dir }}/{{ windfire_ca_root_certificate }}"
+        status_code: 200
+      register: health
+      until: health.status == 200
+      retries: 5
+      delay: 3
+  rescue:
+    # Logs go to stdout, i.e. the journal: there is no log file to tail
+    - name: Get "{{ service_name }}" journal entries
+      command: "journalctl -u {{ service_name }} -n 50 --no-pager"
+      register: service_journal
+      changed_when: false
+      failed_when: false
+
+    - name: Display "{{ service_name }}" journal
+      debug:
+        var: service_journal.stdout_lines
+
+    - name: Fail deployment
+      fail:
+        msg: "{{ service_name }} did not pass the health check, see the journal above"

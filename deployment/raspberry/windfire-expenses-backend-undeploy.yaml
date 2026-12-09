@@ -1,0 +1,152 @@
+--- # Ansible Playbook to remove Windfire Expenses Backend from the expenses_service host group
+# app/data is kept (owned by root, 0700) unless -e purge_data=true (undeploy.sh --purge-data)
+- hosts: expenses_service
+  remote_user: "{{ user }}"
+  become: yes
+  gather_facts: no
+  vars:
+    src_dir: "{{ playbook_dir }}"
+    purge_data: false
+    # conf/config.yml derives the issuer from these: not used here
+    keycloak_server: ""
+    keycloak_server_port: ""
+  vars_files:
+    - "{{ src_dir }}/conf/config.yml"
+  tasks:
+    ###############################################################
+    ##### Windfire Expenses Backend service uninstall Section #####
+    ###############################################################
+    # Task 1: Stop and disable the service
+    - name: Stop and disable "{{ service_name }}" systemd service if running
+      systemd:
+        name: "{{ service_name }}"
+        state: stopped
+        enabled: no
+      ignore_errors: yes
+
+    # Fallback for processes started by hand with start-expenses-backend.sh
+    - name: Get PID for running process "{{ process }}"
+      shell: "pgrep -f {{ process }}"
+      register: app_pid
+      failed_when: app_pid.rc > 1
+      changed_when: false
+
+    - name: Kill "{{ process }}" process gracefully
+      shell: "kill -TERM {{ item }}"
+      with_items: "{{ app_pid.stdout_lines }}"
+      when: app_pid.rc == 0
+      register: kill_result
+      failed_when:
+        - kill_result.rc != 0
+        - '"No such process" not in kill_result.stderr'
+
+    - name: Wait for "{{ process }}" process graceful termination
+      wait_for:
+        path: "/proc/{{ item }}/status"
+        state: absent
+      with_items: "{{ app_pid.stdout_lines }}"
+      when: app_pid.rc == 0
+      ignore_errors: yes
+
+    # Task 2: Remove systemd unit and encrypted credential
+    - name: Remove Windfire Expenses Backend systemd unit file and encrypted credential
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/etc/systemd/system/{{ service_name }}.service"
+        - "/etc/credstore.encrypted/{{ anthropic_credential }}"
+
+    - name: Reload systemd after removing unit file
+      systemd:
+        daemon_reload: yes
+
+    # Task 3: Delete the application, keeping app/data unless purge_data
+    # The pi user and the shared CA certificates in /etc/windfire/ca (owned by windfire-raspberry) are left in place
+    - name: Remove "{{ remote_windfire_expenses_dir }}" folder and all its contents, data included (purge_data)
+      ansible.builtin.file:
+        path: "{{ remote_windfire_expenses_dir }}"
+        state: absent
+      when: purge_data | bool
+
+    - name: Keep data, remove the rest of the deployment
+      when: not (purge_data | bool)
+      block:
+        - name: Find deployment files in "{{ remote_windfire_expenses_dir }}" (all but app/)
+          ansible.builtin.find:
+            paths: "{{ remote_windfire_expenses_dir }}"
+            file_type: any
+            hidden: yes
+            excludes:
+              - app
+          register: top_files
+
+        - name: Find deployment files in "{{ remote_app_dir }}" (all but data/)
+          ansible.builtin.find:
+            paths: "{{ remote_app_dir }}"
+            file_type: any
+            hidden: yes
+            excludes:
+              - data
+          register: app_files
+
+        - name: Remove deployment files (data/ is kept)
+          ansible.builtin.file:
+            path: "{{ item.path }}"
+            state: absent
+          loop: "{{ top_files.files + app_files.files }}"
+          loop_control:
+            label: "{{ item.path }}"
+
+        # The service user is removed below: no file is left owned by a deleted uid
+        - name: Check whether "{{ remote_data_dir }}" exists
+          ansible.builtin.stat:
+            path: "{{ remote_data_dir }}"
+          register: data_dir
+
+        - name: Hand "{{ remote_data_dir }}" over to root (0700), kept for a later deploy
+          ansible.builtin.file:
+            path: "{{ remote_data_dir }}"
+            state: directory
+            recurse: yes
+            owner: root
+            group: root
+          when: data_dir.stat.exists
+
+        - name: Hand "{{ remote_windfire_expenses_dir }}" and "{{ remote_app_dir }}" folders over to root
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0700"
+          loop:
+            - "{{ remote_windfire_expenses_dir }}"
+            - "{{ remote_app_dir }}"
+          when: data_dir.stat.exists
+
+    # Task 4: Remove the service user, after its ACL entry so no entry is left pointing at a deleted uid
+    - name: Check whether "{{ service_user }}" system user exists
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ service_user }}"
+        fail_key: false
+
+    - name: Remove "{{ service_user }}" traverse ACL entry from {{ remote_home_dir }}
+      ansible.posix.acl:
+        path: "{{ remote_home_dir }}"
+        entity: "{{ service_user }}"
+        etype: user
+        state: absent
+      when: (ansible_facts.getent_passwd | default({})).get(service_user)
+
+    - name: Remove "{{ service_user }}" system user
+      ansible.builtin.user:
+        name: "{{ service_user }}"
+        state: absent
+        remove: no
+
+    - name: Remove "{{ service_group }}" system group
+      ansible.builtin.group:
+        name: "{{ service_group }}"
+        state: absent

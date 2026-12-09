@@ -1,0 +1,10 @@
+target-version = "py311"
+line-length = 120
+# app/ is on sys.path at run time (WorkingDirectory) and in the tests (conftest.py): its modules are first-party
+src = ["app", "test"]
+extend-exclude = ["app/windfire-expenses-backend", "test/windfire-expenses-backend-test"]
+
+[lint]
+extend-select = ["I", "B", "UP"]
+# camelCase module names (expensesApiServer, apiRouter, ...) follow the other Windfire services
+ignore = ["N999"]
